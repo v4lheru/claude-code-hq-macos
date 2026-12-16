@@ -9,6 +9,7 @@ A native Mac app for Claude Desktop, VS Code and the terminal.</p>
 
 <p align="center">
   <a href="https://v4lheru.github.io/claude-code-hq-macos/#demo"><strong>Try the interactive demo</strong></a> ·
+  <a href="https://v4lheru.github.io/claude-code-hq-macos/#video">Watch 30s</a> ·
   <a href="#install">Install</a> ·
   <a href="#work-from-the-sidebar">Sidebar tour</a> ·
   <a href="#privacy-and-permissions">Privacy</a> ·
