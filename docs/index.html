@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Claude Code HQ · A Mac sidebar for Claude Code sessions</title>
+<meta name="description" content="See which Claude Code session needs you. Review commands, answer questions and follow subagents across VS Code, Terminal and Desktop on one Mac. Try the demo.">
+<link rel="canonical" href="https://v4lheru.github.io/claude-code-hq-macos/">
+<link rel="icon" href="images/hq.png">
+<meta property="og:title" content="Claude Code HQ · Which session needs you?">
+<meta property="og:description" content="Try a Claude Code approval in a native Mac sidebar. Free and open source for macOS.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://v4lheru.github.io/claude-code-hq-macos/">
+<meta property="og:image" content="https://v4lheru.github.io/claude-code-hq-macos/images/wall.png">
+<meta property="og:image:alt" content="The session wall with fictional Claude Code sessions grouped by status.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="site.css">
+<script defer src="demo.js"></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="./"><img width="39" height="39" src="images/hq.png" alt="">Claude Code HQ</a>
+  <nav><a href="#tour">Screenshots</a><a href="https://github.com/v4lheru/claude-code-hq-macos">GitHub ↗</a></nav>
+</header>
+<main>
+<section class="hero">
+  <div class="pitch">
+    <p class="label">Open source <span>·</span> macOS 14+</p>
+    <h1>Which session<br><em>needs you?</em></h1>
+    <p class="intro">Catch the approval hiding in another window. Review commands and answer Claude Code questions from one sidebar across VS Code, Desktop and Terminal.</p>
+    <div class="actions"><a class="primary" href="https://github.com/v4lheru/claude-code-hq-macos/releases/latest">↓ Get HQ for Mac</a>
+      <a href="https://github.com/v4lheru/claude-code-hq-macos#build-from-source">Build from source ↗</a></div>
+    <p class="note">Apple silicon &amp; Intel · Requires Apple Command Line Tools.<br>The ZIP is ad hoc signed and unnotarized.</p>
+  </div>
+  <div class="demo" id="demo">
+    <div class="bar"><strong><img width="28" height="28" src="images/hq.png" alt="">HQ</strong><span>Interactive demo</span><button id="reset">↺ Reset</button></div>
+    <div class="stack">
+      <div class="label" id="status" role="status">Needs you · 1</div>
+      <article id="request">
+        <small>VS Code · Pebble</small>
+        <h2>Run the color tests?</h2>
+        <code>npm run test:colors</code>
+        <div id="choices"><button id="yes">Allow once</button><button id="no">Deny</button></div>
+        <p id="result" hidden></p>
+      </article>
+      <div class="label green">Running</div>
+      <details>
+        <summary><small>Desktop · Lumen</small><b>Checking theme contrast</b><strong>2 agents</strong></summary>
+        <ul><li>Palette designer <span>Editing palette.ts</span></li><li>Contrast checker <span>Testing 12 pairs</span></li></ul>
+      </details>
+      <details>
+        <summary><small>Terminal · Kite</small><b>Replaying offline edits</b><strong>Usage</strong></summary>
+        <ul><li>Output tokens <span>6,215</span></li><li>Context remaining <span>~68%</span></li></ul>
+      </details>
+    </div>
+    <div class="foot">Try a decision above. Fictional data. No command runs.</div>
+  </div>
+</section>
+<section id="tour">
+  <p class="label">Inside the Mac app</p>
+  <h2>One wall or a 204-point sidebar.</h2>
+  <p>Choose a view to see the native app with sample sessions.</p>
+  <div class="views"><button data-view="wall" aria-pressed="true">Session wall</button><button data-view="slim-answer" aria-pressed="false">Slim sidebar</button><button data-view="agents" aria-pressed="false">Subagents</button></div>
+  <a id="full" href="images/wall.png"><img id="shot" src="images/wall.png" loading="lazy" alt="Session wall with running and completed projects"></a>
+</section>
+<section class="privacy">
+  <h2>What stays on your Mac?</h2>
+  <p>HQ reads local Claude Code records. You choose whether to connect approvals and usage limits. Fit Apps uses Accessibility to resize supported windows. The app enables login startup on first launch from Applications. You can turn it off in the HQ menu.</p>
+  <a href="https://github.com/v4lheru/claude-code-hq-macos#privacy-and-permissions">Review permissions ↗</a>
+</section>
+</main>
+<footer><a href="https://github.com/v4lheru/claude-code-hq-macos">Source on GitHub ↗</a> · MIT · Independent project, unaffiliated with Anthropic.</footer>
+</body>
+</html>
