@@ -1,0 +1,30 @@
+#!/usr/bin/python3 -I
+"""Forward only numeric plan windows and context over HQ's private local socket."""
+import sys, socket, json, os, stat
+from pathlib import Path
+
+def publish(raw):
+    data=json.loads(raw)
+    base=Path.home()/".claude/hq"
+    meta=base.lstat()
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid!=os.getuid() or meta.st_mode & 0o077:return
+    frame=dict(type="meter",session=data.get("session_id"),context=(data.get("context_window") or {}).get("used_percentage"))
+    for k,field in (("five","five_hour"),("week","seven_day")):
+        item=(data.get("rate_limits") or {}).get(field) or {}
+        frame[k]=dict(used=item.get("used_percentage"),reset=item.get("resets_at"))
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+        s.settimeout(.12)
+        s.connect(str(base/"events.sock"))
+        s.sendall((json.dumps(frame)+"\n").encode())
+
+if __name__=="__main__":
+    raw=sys.stdin.buffer.read()
+    try:publish(raw)
+    except Exception:pass
+    if "--standalone" in sys.argv:
+        try:
+            pct=json.loads(raw)["context_window"]["used_percentage"]
+            if type(pct) in (int,float):print("HQ · %.0f%% context used"%pct)
+        except Exception:pass
+    else:
+        sys.stdout.buffer.write(raw)

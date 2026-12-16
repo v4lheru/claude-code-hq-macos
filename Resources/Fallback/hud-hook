@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""hud-hook: Claude Code PermissionRequest hook that asks through the HUD panel.
+
+Reads the hook payload on stdin, shows the panel (./hud beside this file) and
+prints the decision JSON. It prints a decision ONLY for a clean, validated
+answer from the panel. Every other outcome (skip, bad payload, timeout, Esc,
+Open in VS Code, crash, anything unexpected) prints nothing and exits 0, which
+leaves the editor's own prompt as the way to answer.
+
+Environment: HUD_DISABLE=1 turns it off; HUD_QUIET=1 mutes the sound;
+HUD_DEBUG=1 writes logs/hud-hook.log; HUD_TIMEOUT=<seconds> shortens the wait.
+`hud-hook --map` prints the panel input for a payload instead of showing it.
+"""
+import hmac
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import time
+import unicodedata
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+PANEL = os.path.join(HERE, "hud")
+LOG_DIR = os.path.join(HERE, "logs")
+
+MAX_PAYLOAD_BYTES = 1_000_000
+MAX_PANEL_OUTPUT_BYTES = 65_536
+MAX_QUESTIONS = 4
+MIN_OPTIONS, MAX_OPTIONS = 2, 4
+MAX_QUESTION_CHARS = 4_000
+MAX_LABEL_CHARS = 300
+MAX_DETAIL_CHARS = 20_000
+MAX_OTHER_CHARS = 2_000
+MAX_TIMEOUT_S = 3_500  # below the hook's own 3600 s, so this side gives up first
+MULTI_JOINER = ", "
+DENY_MESSAGE = "Denied by the user in the HUD panel."
+
+# Tools whose approval needs more than allow/deny and that the panel cannot answer.
+UNSUPPORTED_TOOLS = frozenset({"ExitPlanMode"})
+DETAIL_KEYS = (("command", "Command"), ("file_path", "Path"), ("notebook_path", "Path"),
+               ("path", "Path"), ("url", "URL"))
+
+DANGER_RE = re.compile(
+    r"(?i)(?<![\w-])(merg\w*|push\w*|clos(?:e|es|ed|ing)|delet\w*|remov\w*|rm|drop\w*|destroy\w*"
+    r"|--force(?:-with-lease)?|--hard|branch\s+-D)(?![\w])")
+COMMAND_RE = re.compile(
+    r"(?:^|(?<=[\s(:]))((?:cd\s+\S+\s*&&\s*)?"
+    r"(?:git|gh|glab|rm|kubectl|helm|docker|railway|npm|pnpm|yarn|terraform|gcloud|bq|psql|curl)"
+    r"\s[^`\n]*)")
+BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+
+
+class Decline(Exception):
+    """Any reason to stay silent and leave the answer to the editor."""
+
+
+def debug(message):
+    if os.environ.get("HUD_DEBUG") != "1":
+        return
+    try:
+        os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(LOG_DIR, "hud-hook.log"),
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as log:
+            log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} pid={os.getpid()} {message}\n")
+    except OSError:
+        pass
+
+
+def visible(text):
+    """Display form: control, format and private-use characters shown as escapes,
+    so a bidi override or a zero-width character cannot hide part of a command."""
+    out = []
+    for char in text:
+        hidden = unicodedata.category(char) in ("Cc", "Cf", "Co", "Cs", "Zl", "Zp")
+        if hidden and char not in "\n\t\u200d":
+            out.append(f"\\u{{{ord(char):04X}}}")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def require(condition, reason):
+    if not condition:
+        raise Decline(reason)
+
+
+def text_field(container, key, limit, required=True):
+    value = container.get(key, "" if not required else None)
+    require(isinstance(value, str), f"{key} is not a string")
+    require(len(value) <= limit, f"{key} is too long")
+    require(value.strip() or not required, f"{key} is empty")
+    return value
+
+
+# ---------------------------------------------------------------- payload -> panel input
+
+def read_payload(stream):
+    raw = stream.read(MAX_PAYLOAD_BYTES + 1)
+    require(len(raw) <= MAX_PAYLOAD_BYTES, "payload too large")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise Decline(f"payload unreadable: {type(error).__name__}") from None
+    require(isinstance(payload, dict), "payload is not an object")
+    require(payload.get("hook_event_name") == "PermissionRequest", "not a PermissionRequest")
+    require(isinstance(payload.get("tool_name"), str) and payload["tool_name"], "no tool name")
+    require(isinstance(payload.get("tool_input"), dict), "no tool input")
+    return payload
+
+
+def should_skip(payload, environ):
+    if environ.get("HUD_DISABLE") == "1":
+        return "HUD_DISABLE"
+    if environ.get("SSH_CONNECTION") or environ.get("SSH_TTY"):
+        return "ssh session"
+    if payload.get("agent_id"):
+        return "subagent frame"
+    return None
+
+
+def find_commands(texts):
+    """Commands quoted in the texts that merge, push, close or delete, verbatim."""
+    found = []
+    for text in texts:
+        candidates = BACKTICK_RE.findall(text) + COMMAND_RE.findall(text)
+        for candidate in candidates:
+            candidate = candidate.strip().rstrip(".,")
+            if candidate and DANGER_RE.search(candidate) and candidate not in found:
+                found.append(candidate)
+    # A backtick span and the same command matched bare are one command.
+    return [c for c in found if not any(c != other and c in other for other in found)]
+
+
+def map_question(question):
+    require(isinstance(question, dict), "question is not an object")
+    text = text_field(question, "question", MAX_QUESTION_CHARS)
+    header = text_field(question, "header", MAX_LABEL_CHARS, required=False)
+    multi = question.get("multiSelect", False)
+    require(isinstance(multi, bool), "multiSelect is not a boolean")
+    options = question.get("options")
+    require(isinstance(options, list) and MIN_OPTIONS <= len(options) <= MAX_OPTIONS,
+            "unexpected option count")
+    mapped, labels = [], []
+    for option in options:
+        require(isinstance(option, dict), "option is not an object")
+        label = text_field(option, "label", MAX_LABEL_CHARS)
+        description = text_field(option, "description", MAX_QUESTION_CHARS, required=False)
+        require(label not in labels, "duplicate option label")
+        require(not (multi and MULTI_JOINER in label), "label would be ambiguous when joined")
+        labels.append(label)
+        mapped.append({"label": visible(label), "description": visible(description)})
+    texts = [text] + [part for option in options
+                      for part in (option["label"], option.get("description", ""))]
+    commands = find_commands(texts)
+    return {
+        "header": visible(header),
+        "question": visible(text),
+        "multiSelect": multi,
+        "caution": bool(commands) or any(DANGER_RE.search(part) for part in texts),
+        "command": visible("\n".join(commands)) if commands else None,
+        "options": mapped,
+    }
+
+
+def map_questions(tool_input):
+    require("answers" not in tool_input, "answers already present")
+    questions = tool_input.get("questions")
+    require(isinstance(questions, list) and 1 <= len(questions) <= MAX_QUESTIONS,
+            "unexpected question count")
+    mapped = [map_question(question) for question in questions]
+    texts = [question["question"] for question in questions]
+    require(len(set(texts)) == len(texts), "duplicate question text")
+    return mapped
+
+
+def map_permission(tool_name, tool_input):
+    require(tool_name not in UNSUPPORTED_TOOLS, "tool needs the editor")
+    summary = tool_input.get("description")
+    summary = summary if isinstance(summary, str) else ""
+    for key, label in DETAIL_KEYS:
+        value = tool_input.get(key)
+        if isinstance(value, str) and value:
+            detail = value
+            break
+    else:
+        label = "Input"
+        detail = json.dumps(tool_input, indent=2, ensure_ascii=False, default=str)
+    if label == "Path" and isinstance(tool_input.get("content"), str):
+        summary = summary or f"Write {len(tool_input['content'])} characters"
+    require(len(detail) <= MAX_DETAIL_CHARS and len(summary) <= MAX_QUESTION_CHARS,
+            "input too long to show whole")
+    return {"tool": visible(tool_name)[:80], "summary": visible(summary),
+            "detailLabel": label, "detail": visible(detail)}
+
+
+WORKTREE_RE = re.compile(r"gitdir:\s*(.+?)/\.git/worktrees/[^/\n]+\s*\Z")
+
+
+def project_label(cwd):
+    """The repository's folder name, plus the worktree's when the session runs in one.
+    Reads only the .git marker on the way up; falls back to the cwd's own name."""
+    fallback = os.path.basename(cwd.rstrip("/"))
+    if not cwd:
+        return fallback
+    try:
+        path = os.path.realpath(cwd)
+        for _ in range(40):
+            marker = os.path.join(path, ".git")
+            if os.path.isdir(marker):
+                return os.path.basename(path) or fallback
+            if os.path.isfile(marker):
+                with open(marker, encoding="utf-8", errors="replace") as handle:
+                    match = WORKTREE_RE.match(handle.read(4096))
+                tree = os.path.basename(path)
+                repo = os.path.basename(match.group(1)) if match else ""
+                return f"{repo} / {tree}" if repo and repo != tree else tree or fallback
+            parent = os.path.dirname(path)
+            if parent == path:
+                break
+            path = parent
+    except (OSError, ValueError):
+        pass
+    return fallback
+
+
+def build_request(payload):
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
+    session = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
+    agent = payload.get("agent_type") if isinstance(payload.get("agent_type"), str) else ""
+    request = {
+        "nonce": secrets.token_hex(16),
+        "project": visible(project_label(cwd))[:60] or "Claude Code",
+        "session": visible(session)[:6],
+        "agent": visible(agent)[:40] or None,
+    }
+    if payload["tool_name"] == "AskUserQuestion":
+        request["kind"] = "questions"
+        request["questions"] = map_questions(payload["tool_input"])
+    else:
+        request["kind"] = "permission"
+        request["permission"] = map_permission(payload["tool_name"], payload["tool_input"])
+    return request
+
+
+# ---------------------------------------------------------------- panel output -> decision
+
+def parse_panel_output(raw, returncode, nonce):
+    require(returncode == 0, f"panel exited {returncode}")
+    require(0 < len(raw) <= MAX_PANEL_OUTPUT_BYTES, "panel output empty or too large")
+    require(raw.endswith(b"\n") and raw.count(b"\n") == 1, "panel output is not one whole line")
+    try:
+        result = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Decline("panel output unreadable") from None
+    require(isinstance(result, dict), "panel output is not an object")
+    echoed = result.get("nonce")
+    require(isinstance(echoed, str) and hmac.compare_digest(echoed, nonce), "nonce mismatch")
+    return result
+
+
+def answer_value(question, answer):
+    """The answer string for one question, from validated option indices."""
+    require(isinstance(answer, dict) and set(answer) == {"selected", "other"}, "answer shape")
+    selected, other = answer["selected"], answer["other"]
+    labels = [option["label"] for option in question["options"]]
+    require(isinstance(selected, list), "selected is not a list")
+    require(all(type(index) is int and 0 <= index < len(labels) for index in selected),
+            "selected index out of range")
+    require(len(set(selected)) == len(selected), "selected index repeated")
+    if other is not None:
+        require(isinstance(other, str) and other.strip() and len(other) <= MAX_OTHER_CHARS,
+                "other text unusable")
+        other = other.strip()
+    if question.get("multiSelect", False):
+        require(selected or other, "nothing chosen")
+        chosen = [labels[index] for index in sorted(selected)]
+        return MULTI_JOINER.join(chosen + ([other] if other else []))
+    require((len(selected) == 1) != (other is not None), "single choice needs exactly one answer")
+    return other if other is not None else labels[selected[0]]
+
+
+def decide(request, result, tool_input):
+    """The hook decision for a validated panel result, or Decline."""
+    action = result.get("action")
+    if request["kind"] == "permission":
+        require(set(result) == {"action", "nonce"}, "unexpected fields")
+        if action == "allow":
+            return {"behavior": "allow"}
+        if action == "deny":
+            return {"behavior": "deny", "message": DENY_MESSAGE}
+        raise Decline(f"no decision: {action}")
+    require(action == "answered", f"no answer: {action}")
+    require(set(result) == {"action", "nonce", "answers"}, "unexpected fields")
+    questions, answers = tool_input["questions"], result["answers"]
+    require(isinstance(answers, list) and len(answers) == len(questions), "answer count")
+    by_question = {question["question"]: answer_value(question, answer)
+                   for question, answer in zip(questions, answers)}
+    return {"behavior": "allow", "updatedInput": {**tool_input, "answers": by_question}}
+
+
+# ---------------------------------------------------------------- running the panel
+
+def timeout_seconds(environ):
+    try:
+        wanted = float(environ.get("HUD_TIMEOUT", MAX_TIMEOUT_S))
+    except ValueError:
+        return MAX_TIMEOUT_S
+    return wanted if 0 < wanted <= MAX_TIMEOUT_S else MAX_TIMEOUT_S
+
+
+def run_panel(request, environ):
+    arguments = [PANEL] + (["--quiet"] if environ.get("HUD_QUIET") == "1" else [])
+    panel = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
+
+    def stop(_signum, _frame):
+        # The editor answered first and Claude Code is ending this hook.
+        panel.terminate()
+        os._exit(0)
+
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, stop)
+    try:
+        raw, _ = panel.communicate(json.dumps(request).encode("utf-8"),
+                                   timeout=timeout_seconds(environ))
+    except subprocess.TimeoutExpired:
+        panel.terminate()
+        try:
+            panel.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            panel.kill()
+        raise Decline("timed out") from None
+    return raw, panel.returncode
+
+
+def main():
+    environ = os.environ
+    payload = read_payload(sys.stdin.buffer)
+    if "--map" in sys.argv[1:]:
+        print(json.dumps(build_request(payload), indent=1, ensure_ascii=False))
+        return
+    skip = should_skip(payload, environ)
+    require(skip is None, f"skipped: {skip}")
+    request = build_request(payload)
+    debug(f"ask tool={payload['tool_name']} request={json.dumps(request, ensure_ascii=True)}")
+    raw, returncode = run_panel(request, environ)
+    result = parse_panel_output(raw, returncode, request["nonce"])
+    decision = decide(request, result, payload["tool_input"])
+    line = json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                              "decision": decision}})
+    debug(f"decision behavior={decision['behavior']}")
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Decline as declined:
+        debug(f"silent: {declined}")
+    except BaseException as error:  # noqa: BLE001 - any failure must leave the editor prompt alone
+        debug(f"silent: unexpected {type(error).__name__}")
+    try:
+        sys.stdout.flush()
+    except OSError:
+        pass
+    os._exit(0)

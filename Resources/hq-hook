@@ -1,0 +1,113 @@
+#!/usr/bin/python3 -I
+"""Route one PermissionRequest to HQ, keeping the installed HUD as fallback."""
+import ctypes
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import socket
+import stat
+import sys
+import unicodedata
+
+BASE = Path.home() / ".claude"
+HUD = BASE / "hud" / "hud-hook"
+if not HUD.is_file() or not os.access(HUD.parent / "hud", os.X_OK):
+    HUD = BASE / "hq" / "fallback" / "hud-hook"
+ENDPOINT = BASE / "hq" / "events.sock"
+
+
+def prepare(payload, request):
+    session = payload.get("session_id")
+    tool = payload["tool_name"]
+    if not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", session):
+        return None
+    args = payload["tool_input"]
+    raw = json.dumps(args, ensure_ascii=False, indent=2)
+    event = dict(id=request["nonce"], session=session, folder=request["project"], tool=tool,
+                 detail=raw, questions=[], handoff=False)
+    # Keep sensitive details out of the dashboard. The original HUD remains available.
+    # "Token" alone appears in normal questions about context usage.
+    private = re.search(r"(?i)password|authorization|api[_ -]?key|bearer |secret|\.env\b|codes\.md|"
+                        r"sk-[a-z0-9_-]{10}|gh[pousr]_|-----BEGIN |[a-z0-9_=-]{48,}|"
+                        r"(?:access|refresh|auth|session|api)[_ -]?token|token[\"' ]*[:=]|token\s+[a-z0-9_-]{12,}", raw)
+    if tool != "AskUserQuestion" and "token" in raw.lower():
+        private = True
+    if (not re.fullmatch(r"[\w.:-]{1,160}", tool) or private or len(raw) > 20000
+            or any(unicodedata.category(c) in ("Cf","Cs","Co","Zl","Zp") for c in raw)):
+        event.update(tool="Private request", detail="Sensitive, unusually formatted or large input. Review the full request in HUD.", handoff=True)
+    elif tool == "AskUserQuestion":
+        questions = request["questions"]
+        for mapped, original in zip(questions, args["questions"]):
+            for option, original_option in zip(mapped["options"], original["options"]):
+                extra = {k:v for k,v in original_option.items() if k not in ("label","description")}
+                if extra:
+                    option["description"] += "\n" + json.dumps(extra, ensure_ascii=False, indent=2)
+        event.update(questions=questions, detail="")
+    elif tool == "Bash" and set(args) == {"command"} and isinstance(args["command"], str):
+        event["detail"] = json.dumps(args["command"], ensure_ascii=False)
+    if len(json.dumps(event)) > 60000:
+        event.update(tool="Private request", detail="Long request. Review the full input in HUD.", questions=[], handoff=True)
+    return event
+
+
+def ask(event, endpoint, timeout):
+    info = endpoint.parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        return None
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+        stream.settimeout(1)
+        stream.connect(str(endpoint))
+        uid, gid = ctypes.c_uint(), ctypes.c_uint()
+        if ctypes.CDLL(None).getpeereid(stream.fileno(), ctypes.byref(uid), ctypes.byref(gid)) or uid.value != os.getuid():
+            return None
+        stream.sendall((json.dumps(event) + "\n").encode())
+        stream.settimeout(min(timeout, 3405))
+        line = stream.makefile("rb").readline(65536)
+        if not line.endswith(b"\n"):
+            return None
+        reply = json.loads(line)
+        if not isinstance(reply, dict) or reply.get("id") != event["id"]:
+            return None
+        action = reply.get("action")
+        if event["handoff"]:
+            return None
+        if not event["questions"] and action in ("allow", "deny"):
+            return {"nonce": event["id"], "action": action}
+        if event["questions"] and action == "answered" and isinstance(reply.get("answers"), list):
+            return {"nonce": event["id"], "action": "answered", "answers": reply["answers"]}
+        return None
+
+
+def route(hud, payload, endpoint, environ):
+    if hud["should_skip"](payload, environ):
+        return None
+    request = hud["build_request"](payload)
+    event = prepare(payload, request)
+    result = None
+    if event:
+        try:
+            result = ask(event, endpoint, hud["timeout_seconds"](environ))
+        except (ValueError, OSError, TypeError):
+            pass
+    if result is None:
+        raw, rc = hud["run_panel"](request, environ)
+        result = hud["parse_panel_output"](raw, rc, request["nonce"])
+    return hud["decide"](request, result, payload["tool_input"])
+
+
+def main():
+    hud = runpy.run_path(str(HUD))
+    payload = hud["read_payload"](sys.stdin.buffer)
+    decision = route(hud, payload, ENDPOINT, os.environ)
+    if decision:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}), flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        # No decision. Claude retains its native prompt.
+        pass
