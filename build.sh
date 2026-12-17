@@ -14,7 +14,7 @@ mkdir -p "$app/Contents/MacOS" "$res/Fallback"
 compile_arch() {
     local arch="$1"
     /usr/bin/swiftc -swift-version 5 -target "$arch-apple-macosx14.0" -framework AppKit -framework SwiftUI \
-        Source/{HQ,Design,Wall,Slim,Usage,Mark,WindowFitter,Login}.swift -o "$work/HQ-$arch"
+        Source/{HQ,Design,Wall,CardGrid,FreezeWatch,Slim,Usage,Mark,WindowFitter,Login}.swift -o "$work/HQ-$arch"
     /usr/bin/swiftc -swift-version 5 -target "$arch-apple-macosx14.0" Source/Fallback/*.swift \
         -framework AppKit -framework SwiftUI -framework Combine -o "$work/hud-$arch"
 }

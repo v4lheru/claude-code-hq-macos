@@ -26,7 +26,7 @@ struct Dashboard: View {
                         if model.data.count > 0 {
                             VStack(alignment: .leading, spacing: 10) {
                                 heading("Needs you", model.data.count, rose, "Waiting for input")
-                                LazyVGrid(columns: [GridItem(small ? .flexible() : .adaptive(minimum: model.data.count == 1 ? 545 : 390), spacing: 14, alignment: .top)], spacing: 10) {
+                                CardGrid(columns: small ? .fixed(1) : .atLeast(model.data.count == 1 ? 545 : 390), columnGap: 14, rowGap: 10) {
                                     ForEach(model.data.prompts) { p in
                                         if slim { SlimRequest(model: model, request: p).id(p.id) }
                                         else { RequestCard(model: model, request: p).id(p.id) }
@@ -221,7 +221,7 @@ struct Dashboard: View {
         if !items.isEmpty && (model.filter == "all" || model.filter == key) {
             VStack(alignment: .leading, spacing: small ? 7 : 11) {
                 heading(title, items.count, color, hint)
-                LazyVGrid(columns: columns(items.count), spacing: small ? 7 : 13) {
+                CardGrid(columns: columns(items.count), columnGap: 13, rowGap: small ? 7 : 13) {
                     ForEach(items) { row in tile(row, color) }
                 }
             }.id(key)
@@ -231,11 +231,8 @@ struct Dashboard: View {
         if slim { SlimSession(model: model, row: row, tint: color) }
         else { SessionCard(model: model, row: row, tint: color) }
     }
-    func columns(_ count: Int) -> [GridItem] {
-        if small || count <= 2 {
-            return Array(repeating: GridItem(.flexible(), spacing: 13, alignment: .top), count: small ? 1 : count)
-        }
-        return [GridItem(.adaptive(minimum: 291), spacing: 13, alignment: .top)]
+    func columns(_ count: Int) -> CardGrid.Columns {
+        small || count <= 2 ? .fixed(small ? 1 : count) : .atLeast(291)
     }
     func blank(_ title: String, _ explain: String) -> some View {
         VStack(spacing: 12) {
@@ -557,12 +554,18 @@ struct RequestCard: View {
             if !reduce { withAnimation(.easeInOut(duration: 0.65).repeatCount(4, autoreverses: true)) { lit = true } }
         }
     }
+    var discard: some View {
+        Button("Discard") { model.decide(request, "discard") }.buttonStyle(.plain).foregroundStyle(muted).font(.caption)
+            .help("Take this off HQ only. Nothing is sent to Claude.")
+    }
     var actions: some View {
         HStack(spacing: 8) {
             if request.handoff {
                 Button("Use HUD") { model.decide(request, "hud") }.buttonStyle(ChipStyle(selected:true))
+                discard
             } else {
                 Button("Use HUD") { model.decide(request, "hud") }.buttonStyle(.plain).foregroundStyle(muted).font(.caption)
+                discard
                 Spacer(minLength: 0)
                 if permission {
                     Button("Deny") { model.decide(request, "deny") }.buttonStyle(ChipStyle(tint: rose))

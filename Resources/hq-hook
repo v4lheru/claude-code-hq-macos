@@ -16,6 +16,7 @@ HUD = BASE / "hud" / "hud-hook"
 if not HUD.is_file() or not os.access(HUD.parent / "hud", os.X_OK):
     HUD = BASE / "hq" / "fallback" / "hud-hook"
 ENDPOINT = BASE / "hq" / "events.sock"
+ASIDE = object()  # taken off HQ by the user, or answered elsewhere: no decision, and no HUD either
 
 
 def prepare(payload, request):
@@ -26,7 +27,7 @@ def prepare(payload, request):
     args = payload["tool_input"]
     raw = json.dumps(args, ensure_ascii=False, indent=2)
     event = dict(id=request["nonce"], session=session, folder=request["project"], tool=tool,
-                 detail=raw, questions=[], handoff=False)
+                 detail=raw, questions=[], handoff=False, aside=True)
     # Keep sensitive details out of the dashboard. The original HUD remains available.
     # "Token" alone appears in normal questions about context usage.
     private = re.search(r"(?i)password|authorization|api[_ -]?key|bearer |secret|\.env\b|codes\.md|"
@@ -64,13 +65,20 @@ def ask(event, endpoint, timeout):
             return None
         stream.sendall((json.dumps(event) + "\n").encode())
         stream.settimeout(min(timeout, 3405))
-        line = stream.makefile("rb").readline(65536)
+        lines = stream.makefile("rb")
+        line = lines.readline(65536)
         if not line.endswith(b"\n"):
             return None
         reply = json.loads(line)
         if not isinstance(reply, dict) or reply.get("id") != event["id"]:
             return None
         action = reply.get("action")
+        if action == "discard":
+            try:
+                lines.read(1)  # Claude's own prompt is still open, so keep waiting until HQ hangs up
+            except OSError:
+                pass
+            return ASIDE
         if event["handoff"]:
             return None
         if not event["questions"] and action in ("allow", "deny"):
@@ -91,6 +99,8 @@ def route(hud, payload, endpoint, environ):
             result = ask(event, endpoint, hud["timeout_seconds"](environ))
         except (ValueError, OSError, TypeError):
             pass
+    if result is ASIDE:
+        return None
     if result is None:
         raw, rc = hud["run_panel"](request, environ)
         result = hud["parse_panel_output"](raw, rc, request["nonce"])

@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk
 if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == */CommandLineTools && -d "$sdk" ]]; then export SDKROOT="$sdk"; fi
 /usr/bin/swiftc -swift-version 5 -target "$(uname -m)-apple-macosx14.0" -D PREVIEW \
-    Source/{HQ,Design,Wall,Slim,Usage,Mark,WindowFitter,Login}.swift tests/Render.swift -o "$work/render"
+    Source/{HQ,Design,Wall,CardGrid,FreezeWatch,Slim,Usage,Mark,WindowFitter,Login}.swift tests/Render.swift -o "$work/render"
 /usr/bin/swiftc Source/Mark.swift Source/Icon.swift -o "$work/icon"
 (
     cd "$work"

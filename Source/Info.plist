@@ -6,8 +6,8 @@
 <key>CFBundleIdentifier</key><string>dev.v4lheru.claudecodehq</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>ClaudeCodeHQ</string>
-<key>CFBundleVersion</key><string>13</string>
-<key>CFBundleShortVersionString</key><string>0.4.6</string>
+<key>CFBundleVersion</key><string>18</string>
+<key>CFBundleShortVersionString</key><string>0.4.11</string>
 <key>CFBundleIconFile</key><string>HQ</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>

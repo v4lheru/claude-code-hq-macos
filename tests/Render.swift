@@ -171,6 +171,32 @@ struct Render {
         precondition(area.fit(maximized) == fitted && area.fit(fitted) == nil)
         precondition(area.fit(maximized.offsetBy(dx:1710,dy:0)) == nil)
         precondition(area.fit(CGRect(x:1030,y:100,width:620,height:700))?.origin.x == 682)
+        precondition(WindowFitter.summary(moved:0,stuck:0) == "Already fitted")
+        precondition(WindowFitter.summary(moved:1,stuck:2) == "Fitted 1 window")
+        precondition(WindowFitter.summary(moved:0,stuck:2) == "2 windows won’t fit")
+        // A Fit Apps click always gets an answer. No room beside this sidebar, so no real window can move.
+        var fitAnswer: String?
+        let narrow = DockArea(screen:visible,available:CGRect(x:0,y:34,width:10,height:10))
+        WindowFitter().update(narrow,includeAll:true) { fitAnswer = $0 }
+        for _ in 0..<100 where fitAnswer == nil { RunLoop.main.run(until:Date().addingTimeInterval(0.1)) }
+        precondition(fitAnswer == "Already fitted")
+        // Updates arrive in pieces: lines split across reads, several per read, nothing lost.
+        var buffer = LineBuffer()
+        precondition(buffer.add(Data("{\"a\"".utf8)).isEmpty)
+        precondition(buffer.add(Data(":1}\n{\"same\":true}\n\nta".utf8)) == [Data("{\"a\":1}".utf8), LineBuffer.same, Data()])
+        precondition(buffer.add(Data("il\n".utf8)) == [Data("tail".utf8)])
+        // Equal columns: one in the sidebar, as many as fit on the wall.
+        precondition(CardGrid(columns:.fixed(1),columnGap:13,rowGap:7).count(in:384) == 1)
+        precondition(CardGrid(columns:.atLeast(291),columnGap:13,rowGap:13).count(in:1040) == 3)
+        precondition(CardGrid(columns:.atLeast(545),columnGap:14,rowGap:10).count(in:300) == 1)
+        // A responsive window is left alone; a blocked one is reported once.
+        let freezes = DispatchQueue(label:"freezes")
+        var frozen = 0
+        FreezeWatch(limit:0.5,every:0.1) { freezes.sync { frozen += 1 } }.start()
+        RunLoop.main.run(until:Date().addingTimeInterval(1.5))
+        precondition(freezes.sync { frozen } == 0)
+        Thread.sleep(forTimeInterval:2.5)
+        precondition(freezes.sync { frozen } == 1)
         let monitor = visible.offsetBy(dx:-1710,dy:400)
         let other = DockArea.make(visible:monitor,sidebar:DockArea.sidebar(monitor,width:480,left:false),primaryTop:1107,left:false)
         precondition(other.fit(maximized.offsetBy(dx:-1710,dy:-400))?.maxX == -480)

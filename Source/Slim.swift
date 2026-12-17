@@ -171,23 +171,25 @@ struct AttentionPulse: View {
     }
     var body: some View {
         Group {
-            if reduce { border(1) }
+            if reduce { border }
             else {
-                TimelineView(.animation(minimumInterval: 1.0/24.0)) { frame in
+                TimelineView(.animation(minimumInterval: 1.0/12.0)) { frame in
                     #if PREVIEW
-                    border(1) // Capture the peak of the pulse in still images.
+                    border // Capture the peak of the pulse in still images.
                     #else
-                    border(Self.strength(frame.date.timeIntervalSinceReferenceDate))
+                    // Only the fade changes: redrawing the glow itself for each frame cost 3% of a core.
+                    border.opacity(0.2 + 0.8 * Self.strength(frame.date.timeIntervalSinceReferenceDate))
                     #endif
                 }
             }
         }.allowsHitTesting(false).accessibilityHidden(true)
     }
-    func border(_ intensity: Double) -> some View {
+    var border: some View {
         let red = Color(rgb:0xff4e65)
         return RoundedRectangle(cornerRadius:11,style:.continuous)
-            .strokeBorder(red.opacity(0.25 + 0.75 * intensity),lineWidth:1.25 + intensity)
-            .shadow(color:red.opacity(0.68 * intensity),radius:4)
+            .strokeBorder(red,lineWidth:2.25)
+            .shadow(color:red.opacity(0.68),radius:4)
+            .padding(12).drawingGroup().padding(-12) // room for the glow
     }
 }
 
@@ -250,7 +252,7 @@ struct SlimRequest: View {
 struct FitAppsButton: View {
     @ObservedObject var model: Controller
     var body: some View {
-        Button { model.setFitting(true) } label: {
+        Button(action: model.fitNow) {
             HStack(spacing: 4) {
                 Image(systemName:model.trusted ? "rectangle.split.2x1" : "lock.open")
                     .font(.system(size:10,weight:.semibold))

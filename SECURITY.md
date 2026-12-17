@@ -6,6 +6,10 @@ Only enable approvals on a Mac and macOS account you trust. HQ communicates with
 
 The approval hook can delegate to an existing HUD under `~/.claude/hud/` or to the bundled fallback. Review an existing HUD before enabling this integration. The bundled fallback can write request details to its local log when `HUD_DEBUG=1`. Leave debug logging off during normal use.
 
+Once approvals are connected, HQ replaces its own copy of the hook in `~/.claude/hq/` when a new version starts. It leaves files it does not recognize alone. **Discard** never approves, denies or answers a request.
+
+HQ notices that a mouse click happened so it can step behind menu-bar panels. It does not record where you clicked or on what, and it does not read typing in other apps.
+
 Use the two **Disconnect** actions in HQ before uninstalling if you connected approvals or usage limits. Check your Claude settings if you have since edited those hooks manually. Accessibility and login are independent settings.
 
 ## Reporting a concern

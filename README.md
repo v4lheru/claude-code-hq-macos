@@ -60,6 +60,8 @@ HQ uses the SwiftUI and AppKit frameworks and Apple's `/usr/bin/python3`. It obs
 
 **Why does Fit Apps keep asking?** Check **System Settings → Privacy & Security → Accessibility**. If HQ is already listed and the app still prompts, choose **⋯ → Repair Fit apps…** and grant access to the installed copy again. Ad hoc builds can need a fresh grant after an update.
 
+**I already answered in VS Code. Why is the card still in HQ?** Answers given elsewhere clear by themselves within a few seconds, and an approved command clears when it finishes. **Discard** takes any card off HQ straight away. It sends nothing to Claude, so a request you have not answered keeps waiting there.
+
 **How do I update or remove HQ?** For removal, disconnect approvals and usage limits in **⋯** first. For both updates and removal, turn off **Start at login and keep running**, then quit HQ. Replace or remove the app. After an update, reopen HQ and turn login back on if desired. Disconnecting leaves local helper files in `~/.claude/hq/`.
 
 </details>
@@ -95,6 +97,7 @@ Finder selects the universal app. Move it into Applications before launching. If
 
 ```bash
 /usr/bin/python3 -I -B tests/test_bridge.py
+/usr/bin/python3 -I -B tests/test_discard.py
 bash scripts/screenshots.sh
 ```
 

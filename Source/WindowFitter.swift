@@ -54,27 +54,48 @@ final class WindowFitter {
     private let gate = DispatchSemaphore(value: 1)
     private var lastArea: DockArea?
     private var pendingFullPass = false
+    private var pendingReport: ((String) -> Void)?
+    enum Outcome { case fits, moved, stuck }
 
-    func update(_ area: DockArea, includeAll: Bool = false, previousMaximized: CGRect? = nil) {
+    /// What the Fit Apps button says after a pass, so a click that has nothing to move still gets an answer.
+    static func summary(moved: Int, stuck: Int) -> String {
+        if moved > 0 { return "Fitted \(moved) window\(moved == 1 ? "" : "s")" }
+        if stuck > 0 { return "\(stuck) window\(stuck == 1 ? "" : "s") won’t fit" }
+        return "Already fitted"
+    }
+
+    /// `report` is called once on the main queue, after the next full pass.
+    func update(_ area: DockArea, includeAll: Bool = false, previousMaximized: CGRect? = nil, report: ((String) -> Void)? = nil) {
+        if let report { pendingReport = report }
         // Don't drop an explicit Fit Apps click if the background pass is busy.
         pendingFullPass = pendingFullPass || includeAll
         guard gate.wait(timeout: .now()) == .success else { return }
-        let apps = NSWorkspace.shared.runningApplications
-        let visible = apps.filter { $0.activationPolicy == .regular && $0.bundleIdentifier != SidebarLayer.settingsID && !$0.isHidden && !$0.isTerminated && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
-        let active = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let initial = pendingFullPass || lastArea != area
         pendingFullPass = false
+        let answer = initial ? pendingReport : nil
+        if initial { pendingReport = nil }
         lastArea = area
-        let pids = visible.filter { initial || $0.processIdentifier == active }.map(\.processIdentifier)
+        // Every second only the app in use is checked; asking macOS about all of them is for full passes.
+        let apps = initial ? NSWorkspace.shared.runningApplications : [NSWorkspace.shared.frontmostApplication].compactMap { $0 }
+        let pids = apps.filter { $0.activationPolicy == .regular && $0.bundleIdentifier != SidebarLayer.settingsID && !$0.isHidden && !$0.isTerminated && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }.map(\.processIdentifier)
         queue.async { [self] in
             defer { gate.signal() }
+            var moved = 0, stuck = 0
             for pid in pids {
                 let app = AXUIElementCreateApplication(pid)
                 AXUIElementSetMessagingTimeout(app, 0.12)
                 let windows = (read(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
                 for window in windows.prefix(40) {
-                    apply(window, area: area, previousMaximized: initial ? previousMaximized : nil)
+                    switch apply(window, area: area, previousMaximized: initial ? previousMaximized : nil) {
+                    case .moved: moved += 1
+                    case .stuck: stuck += 1
+                    case .fits: break
+                    }
                 }
+            }
+            if let answer {
+                let text = WindowFitter.summary(moved: moved, stuck: stuck)
+                DispatchQueue.main.async { answer(text) }
             }
         }
     }
@@ -117,18 +138,19 @@ final class WindowFitter {
             AXUIElementSetAttributeValue(w,kAXPositionAttribute as CFString,value)
         }
     }
-    private func apply(_ w: AXUIElement, area: DockArea, previousMaximized: CGRect?) {
+    private func apply(_ w: AXUIElement, area: DockArea, previousMaximized: CGRect?) -> Outcome {
         AXUIElementSetMessagingTimeout(w, 0.12)
         guard (read(w,kAXSubroleAttribute) as? String) == kAXStandardWindowSubrole,
               !flag(w,kAXMinimizedAttribute), !flag(w,"AXFullScreen"),
-              let now = frame(w), let target = area.fit(now, previousMaximized: previousMaximized),
-              writable(w,kAXSizeAttribute), writable(w,kAXPositionAttribute) else { return }
+              let now = frame(w), let target = area.fit(now, previousMaximized: previousMaximized) else { return .fits }
+        guard writable(w,kAXSizeAttribute), writable(w,kAXPositionAttribute) else { return .stuck }
         let index = saved.firstIndex { CFEqual($0.window,w) }
-        if let index, saved[index].fitted.isNear(now) { return }
+        if let index, saved[index].fitted.isNear(now) { return .stuck }
         writeFrame(w,now:now,target:target)
-        guard let after = frame(w), !after.isNear(now) else { return }
+        guard let after = frame(w), !after.isNear(now) else { return .stuck }
         if let index { saved.remove(at: index) }
         saved.append(Saved(window:w,original:now,fitted:after))
+        return .moved
     }
 }
 

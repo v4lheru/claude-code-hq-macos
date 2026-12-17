@@ -191,8 +191,11 @@ class Stream:
         return ""
 
 class Index:
+    REUSE=30  # seconds an untouched session keeps its totals; "active" and "today" also depend on the clock
+
     def __init__(self):
         self.files={}
+        self.done={}
 
     def scan(self,paths,now=None):
         now=now or time.time()
@@ -211,6 +214,7 @@ class Index:
             warning=""
             tool_counts=collections.Counter()
             main=None
+            streams=[]
             for file in group:
                 if file.is_symlink() or file.parent.is_symlink() or not file.is_file():continue
                 keep.add(file)
@@ -220,6 +224,14 @@ class Index:
                 except (ValueError,OSError,TypeError):
                     partial=True
                     continue
+                streams.append((file,stream))
+            key=(partial,midnight,[(str(f),s.fingerprint,s.meta_key) for f,s in streams])
+            old=self.done.get(sid)
+            if old and old[0]==key and 0<=now-old[1]<self.REUSE:
+                if old[2]:result[sid]=old[2]
+                continue
+            self.done[sid]=(key,now,None)
+            for file,stream in streams:
                 partial|=stream.partial
                 stats=stream.stats(seen,now,midnight)
                 tool_counts.update(stream.calls)
@@ -248,5 +260,7 @@ class Index:
                 model=pretty(main.model),effort=main.effort,context=main.context,
                 capacity=window(main.model),start=main.first,last=main.last,
                 warning=warning,partial=partial,top=[dict(name=k,count=v) for k,v in tool_counts.most_common(6)])
+            self.done[sid]=(key,now,result[sid])
+        self.done={k:v for k,v in self.done.items() if k in paths}
         self.files={k:v for k,v in self.files.items() if k in keep}
         return result

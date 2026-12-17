@@ -73,6 +73,36 @@ def limits():
     return {o: d["week"]["used"] for o, d in json.loads(out.getvalue())["limitsBySource"].items()}
 
 
+def updates():
+    """An unchanged list is only acknowledged; any change sends the whole list again."""
+    b = hq["Broker"]()
+    b.rows = [dict(id=SID, host="Desktop", state="idle", time=0)]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        b.emit()
+        b.emit()
+        b.rows = [dict(id=SID, host="Desktop", state="running", time=0)]
+        b.emit()
+    return ["same" if json.loads(l) == dict(same=True) else json.loads(l)["rows"][0]["state"] for l in out.getvalue().splitlines()]
+
+
+def totals():
+    """Output tokens after: first read, nothing new, one more request, and half a minute later."""
+    def request(n, age):
+        return line("assistant", [dict(type="text", text="x")], age, sessionId=SID, requestId=f"r{n}").replace(
+            '"role":"assistant"', '"role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":100}') + "\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        path, index, now = Path(tmp) / f"{SID}.jsonl", hq["Index"](), time.time()
+        path.write_text(request(1, 250))
+        first = index.scan({SID: path}, now)[SID]
+        again = index.scan({SID: path}, now + 5)[SID]
+        with path.open("a") as f:
+            f.write(request(2, 240))
+        more = index.scan({SID: path}, now + 10)[SID]
+        later = index.scan({SID: path}, now + 100)[SID]
+    return first["main"]["output"], again is first, more["main"]["output"], more["main"]["recent"], later["main"]["recent"]
+
+
 cmd = "Run this:\n\n```bash\nsudo thing\n```"
 short = "Ready when you are.\n\n```bash\nsudo thing\n```"
 later = "When you bring that version here, you'll need to click Open Anyway."
@@ -104,6 +134,8 @@ cases = [
     ("what counts as Claude", [True, True, False, False, False], [hq["claude_binary"](p) for p in (
         b"/Users/x/.local/share/claude/versions/2.1.341", b"/opt/homebrew/bin/claude",
         b"/Users/x/claude/versions/notes/vim", b"/Users/x/claude/versions/2.1.341/bash", b"")]),
+    ("unchanged list is not sent again", ["idle", "same", "running"], updates()),
+    ("token totals reused only while nothing changed", (100, True, 200, 200, 0), totals()),
     ("limits of two accounts stay apart", {"Terminal": 90, "Desktop": 53}, limits()),
 ]
 failed = 0

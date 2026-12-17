@@ -89,6 +89,29 @@ func age(_ t: Double) -> String {
     return sec < 5 ? "now" : sec < 60 ? "\(sec)s" : sec < 3600 ? "\(sec/60)m" : sec < 86400 ? "\(sec/3600)h" : "\(sec/86400)d"
 }
 
+/// Splits the helper's output into lines, looking at each byte once however large the update is.
+struct LineBuffer {
+    /// bridge.py's SAME: nothing changed since the last update.
+    static let same = Data(#"{"same":true}"#.utf8)
+    private var rest = Data()
+    mutating func add(_ chunk: Data) -> [Data] {
+        var lines = [Data]()
+        chunk.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            guard let base = bytes.baseAddress else { return }
+            var start = 0
+            while start < bytes.count, let hit = memchr(base + start, 10, bytes.count - start) {
+                let end = UnsafeRawPointer(hit) - base
+                rest.append(contentsOf: bytes[start..<end])
+                lines.append(rest)
+                rest = Data()
+                start = end + 1
+            }
+            rest.append(contentsOf: bytes[start...])
+        }
+        return lines
+    }
+}
+
 final class HQPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
@@ -189,6 +212,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         if toolsAvailable && FileManager.default.isExecutableFile(atPath:"/usr/bin/python3") {
             startBridge()
             configureLogin()
+            FreezeWatch(frozen: FreezeWatch.restart).start()
             // An explicit local upgrade can request one fresh prompt after clearing a stale grant.
             // Normal launches and permission polling never open System Settings.
             if UserDefaults.standard.bool(forKey: "requestFitOnNextLaunch") {
@@ -219,8 +243,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshLayer),
             name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in self?.refreshLayer() }
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.syncFitting() }
+        // Menu-bar panels open on a click, so look right after one; the slow timer catches the rest.
+        NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
+            for delay in [0.15, 0.5] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self?.refreshLayer() } }
+        }
+        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.refreshLayer() }.tolerance = 0.3
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.syncFitting() }.tolerance = 0.2
         Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             guard let self = self, !self.stopping else { return }
             if Date().timeIntervalSince(self.lastUpdate) > 10 {
@@ -275,14 +303,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         lastUpdate = Date()
         let reader = output.fileHandleForReading
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var buffer = Data()
+            var buffer = LineBuffer()
             while true {
-                let chunk = reader.availableData
+                // This block never returns, so without its own pool every chunk ever read stays in memory.
+                let chunk = autoreleasepool { reader.availableData }
                 if chunk.isEmpty { break }
-                buffer.append(chunk)
-                while let end = buffer.firstIndex(of: 10) {
-                    let line = Data(buffer[..<end])
-                    buffer.removeSubrange(...end)
+                for line in buffer.add(chunk) {
+                    if line == LineBuffer.same {
+                        DispatchQueue.main.async { [weak self] in self?.lastUpdate = Date() }
+                        continue
+                    }
                     if let state = try? JSONDecoder().decode(Snapshot.self, from: line) {
                         DispatchQueue.main.async { [weak self] in self?.receive(state) }
                     }
@@ -358,7 +388,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
             var bytes = try JSONEncoder().encode(Decision(id: request.id, action: action, answers: answers))
             bytes.append(10)
             try input.write(contentsOf: bytes)
-            feedback = action == "hud" ? "Sent to HUD" : "Response sent · Check session for result"
+            feedback = action == "hud" ? "Sent to HUD" : action == "discard" ? "Discarded here · Claude still has it" : "Response sent · Check session for result"
         } catch { feedback = "Connection lost · Check Claude" }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.feedback = "" }
     }
@@ -410,6 +440,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         UserDefaults.standard.set(width, forKey: "sidebarWidth")
         applyFrame(animated: false)
     }
+    /// The Fit Apps button: the same pass as before, and it says what happened even when nothing had to move.
+    func fitNow() {
+        fitReport = { [weak self] text in
+            self?.feedback = text
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                if self?.feedback == text { self?.feedback = "" }
+            }
+        }
+        setFitting(true)
+        fitReport = nil
+    }
+    private var fitReport: ((String) -> Void)?
     func setFitting(_ enabled: Bool) {
         fitEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "fitEnabled")
@@ -496,7 +538,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, Obser
         if let area {
             let regular = DockArea.sidebar(area.screen, width: sidebarWidth, left: false)
             let previous = isSlim ? area.screen.divided(atDistance: regular.width, from: .maxXEdge).remainder : nil
-            fitter.update(area, includeAll: includeAll || justGranted, previousMaximized: previous)
+            fitter.update(area, includeAll: includeAll || justGranted, previousMaximized: previous, report: fitReport)
         }
     }
     @objc func fold() {

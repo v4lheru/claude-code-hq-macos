@@ -21,6 +21,8 @@ PRIVATE = re.compile(r"(?i)(?:password|api[_ -]?key|bearer |authorization|secret
 UUID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 DESKTOP_ID = re.compile(r"local_[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 lib = ctypes.CDLL(None)
+SAME = '{"same":true}'  # HQ.swift startBridge() reads this as "nothing changed, still here"
+TOTALS_EVERY = 5.5  # seconds between token totals; session states still refresh every 2
 
 
 def display(raw, limit=170):
@@ -258,6 +260,46 @@ def digest(path, desktop=False):
     return text, tool, final, stamp, bars, recent, reminder, question_pending
 
 
+def same_request(block, prompt):
+    """Whether this tool call in a transcript is the one hq-hook described in `prompt`."""
+    args = block.get("input")
+    if block.get("name") != prompt["tool"] or not isinstance(args, dict):
+        return False
+    if prompt["questions"]:
+        asked = args.get("questions")
+        return isinstance(asked, list) and [(q.get("header") or "", q.get("question")) for q in asked] == [
+            (q["header"], q["question"]) for q in prompt["questions"]]
+    # Compared as values: Claude orders the keys differently in the transcript.
+    return json.loads(prompt["detail"]) == (args["command"] if block["name"] == "Bash" and set(args) == {"command"} else args)
+
+
+def answered(path, prompt, since, start=0):
+    """When Claude got its answer to this request after `since`, so in VS Code, the terminal or Claude itself. 0 if it has not."""
+    with path.open("rb") as stream:
+        stream.seek(start)
+        lines = stream.read(32 * 1024 * 1024).splitlines()
+    results, latest = {}, 0
+    for line in reversed(lines):
+        if b'"tool_result"' not in line and b'"tool_use"' not in line:
+            continue
+        try:
+            item = json.loads(line)
+            if item.get("isSidechain"):
+                continue
+            ts = datetime.datetime.fromisoformat(item["timestamp"].replace("Z", "+00:00")).timestamp()
+            for block in item["message"]["content"]:
+                if block.get("type") == "tool_result":
+                    results[block.get("tool_use_id")] = ts
+                elif block.get("type") == "tool_use" and same_request(block, prompt):
+                    if block.get("id") not in results:
+                        return 0  # an identical request is still open, and it may be this one
+                    if results[block["id"]] > since:
+                        latest = max(latest, results[block["id"]])
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+            continue
+    return latest
+
+
 class Registry:
     def __init__(self, root=ROOT, check=alive, terminal=code_terminal):
         self.root, self.check, self.terminal = root, check, terminal
@@ -308,6 +350,7 @@ class Registry:
                     reminder = ""
                 elif question_pending:
                     state, summary = "attention", "Question waiting · Open the session to answer in " + host
+                    when = stamp or when  # a question is as old as itself, whatever the session status does next
                 elif reminder:
                     state, summary = "attention", text or reminder
                 elif status in ("busy", "working", "running", "active", "processing", "thinking"):
@@ -394,6 +437,10 @@ class Broker:
         self.meters = {}
         self.limits = {}
         self.indexing = True
+        self.sent = None
+        self.aside = {}  # requests taken off HQ; the event is set once Claude has its answer
+        self.quiet = {}  # session: (until when its "waiting" is dealt with, what to show instead)
+        self.read = {}
 
     def meter(self, data):
         sid = data.get("session")
@@ -423,6 +470,9 @@ class Broker:
             sid=row["id"]
             usage=self.usage.get(sid)
             row=dict(row,usage=usage)
+            until,instead=self.quiet.get(sid,(0,""))
+            if row["state"]=="attention" and not row.get("reminder") and row["time"]<=until:
+                row.update(state="idle",summary=instead+row["host"])
             if usage and sid in self.meters and self.meters[sid][0]>=usage["last"]:
                 row["usage"]=dict(usage,reported=self.meters[sid][1])
             if usage:
@@ -430,8 +480,11 @@ class Broker:
                 if last>row["time"] and row["state"]!="attention":
                     row.update(time=last,state="running",summary="Subagent activity · "+next(a["name"] for a in usage["agents"] if a["last"]==last))
             rows.append(row)
-        print(json.dumps(dict(rows=rows, indexing=self.indexing, limits=latest, limitsBySource=self.limits, meterEnabled=meter_enabled(), prompts=[p[0] for p in self.pending.values()],
-                              online=self.online, installed=installed()), allow_nan=False), flush=True)
+        text=json.dumps(dict(rows=rows, indexing=self.indexing, limits=latest, limitsBySource=self.limits, meterEnabled=meter_enabled(), prompts=[p[0] for k,p in self.pending.items() if k not in self.aside],
+                              online=self.online, installed=installed()), allow_nan=False)
+        # Hundreds of agents make this a few hundred KB, so an unchanged list is only acknowledged.
+        print(SAME if text==self.sent else text, flush=True)
+        self.sent=text
 
     async def handle(self, reader, writer):
         nonce = None
@@ -453,14 +506,21 @@ class Broker:
                 return
             future = asyncio.get_running_loop().create_future()
             nonce = key
-            self.pending[key] = (data, future)
+            started = time.time()
+            self.pending[key] = (data, future, started)
             self.emit()
             lost = asyncio.create_task(reader.read(1))
             try:
                 done, _ = await asyncio.wait((future, lost), timeout=3400, return_when=asyncio.FIRST_COMPLETED)
+                if lost in done and not future.done():  # Claude ended the hook itself: answered or cancelled there
+                    self.quiet[data["session"]] = (time.time(), "Closed in ")
                 if lost not in done and future in done and not reader.at_eof():
                     writer.write((json.dumps({"id": key, **future.result()}, ensure_ascii=False) + "\n").encode())
                     await writer.drain()
+                    if key in self.aside:
+                        over = asyncio.create_task(self.aside[key].wait())
+                        await asyncio.wait((over, lost), timeout=max(0, 3400 - (time.time() - started)), return_when=asyncio.FIRST_COMPLETED)
+                        over.cancel()
             finally:
                 lost.cancel()
         except (ValueError, KeyError, TypeError, OSError, asyncio.TimeoutError):
@@ -469,6 +529,8 @@ class Broker:
             writer.close()
             if nonce:
                 self.pending.pop(nonce, None)
+                self.aside.pop(nonce, None)
+                self.read.pop(nonce, None)
                 self.emit()
 
     def decide(self, obj):
@@ -477,17 +539,61 @@ class Broker:
         item = self.pending.get(obj.get("id"))
         if not item:
             return
-        prompt, future = item
+        if obj.get("action") == "discard":
+            self.discard(obj["id"])
+            return
+        prompt, future, _ = item
         reply = validated_reply(prompt, obj)
         if reply is not None and not future.done():
+            if reply["action"] != "hud":
+                # Until the next look at this session it still says "waiting"; that is not a new request.
+                self.quiet[prompt["session"]] = (time.time(), "Answer sent · ")
             future.set_result(reply)
+
+    def discard(self, key, answered=0):
+        """Take a request off HQ without deciding it. Claude's own prompt stays as it is."""
+        prompt, future, _ = self.pending[key]
+        if key not in self.aside:
+            if future.done():
+                return
+            self.aside[key] = asyncio.Event()
+            self.quiet[prompt["session"]] = (answered, "Answered in ") if answered else (time.time(), "Discarded here · Still open in ")
+            if prompt.get("aside") is True:  # an older hook would open the HUD, so it is only hidden
+                future.set_result({"action": "discard"})
+        if answered:
+            self.aside[key].set()
+        self.emit()
+
+    def settled(self, paths):
+        """Requests that were answered somewhere else, and when. Reads a transcript only after it changed."""
+        found = []
+        for key, (prompt, _, since) in list(self.pending.items()):
+            try:
+                if prompt["handoff"]:  # hq-hook kept its content back, so there is nothing to compare
+                    continue
+                path = paths[prompt["session"]]
+                info = path.stat()
+                changed, start = self.read.get(key, (0, max(0, info.st_size - 384 * 1024)))
+                if changed == info.st_mtime_ns:
+                    continue
+                self.read[key] = info.st_mtime_ns, start
+                when = answered(path, prompt, since, start)
+                if when:
+                    found.append((key, when))
+            except (KeyError, OSError):
+                continue
+        return found
 
     async def observe(self):
         registry = Registry()
         index = Index()
         work = None
+        scanned = -TOTALS_EVERY
         while True:
             self.rows = await asyncio.to_thread(registry.collect)
+            for key, when in await asyncio.to_thread(self.settled, dict(registry.paths)) if self.pending else ():
+                if key in self.pending:
+                    self.discard(key, answered=when)
             if work and work.done():
                 try:
                     self.usage = work.result()
@@ -496,7 +602,8 @@ class Broker:
                     self.usage = {}
                     self.indexing = True
                 work = None
-            if not work:
+            if not work and time.monotonic() - scanned >= TOTALS_EVERY:
+                scanned = time.monotonic()
                 work = asyncio.create_task(asyncio.to_thread(index.scan,dict(registry.paths)))
             self.emit()
             await asyncio.sleep(2)
@@ -518,6 +625,17 @@ def installed():
         return False
 
 
+def refresh_hook(base=BASE):
+    """Claude runs a copy of hq-hook in the HQ folder. Once connected, keep that copy on this version."""
+    ours, copy = Path(__file__).with_name("hq-hook"), base / "hq-hook"
+    try:
+        if installed() and copy.is_file() and copy.read_bytes() != ours.read_bytes():
+            install = runpy.run_path(str(Path(__file__).with_name("configure.py")))["install_file"]
+            install(ours, copy, b"Route one PermissionRequest to HQ")
+    except (OSError, RuntimeError):
+        pass
+
+
 async def main():
     os.umask(0o077)
     BASE.mkdir(mode=0o700, exist_ok=True)
@@ -530,6 +648,7 @@ async def main():
         if not stat.S_ISSOCK(SOCK.lstat().st_mode):
             raise PermissionError()
         SOCK.unlink()
+    refresh_hook()
     broker = Broker()
     server = await asyncio.start_unix_server(broker.handle, str(SOCK), limit=65536)
     broker.online = True
